@@ -8,7 +8,7 @@ import fitz  # PyMuPDF
 import pdfplumber
 from docx import Document
 from deep_translator import GoogleTranslator, MyMemoryTranslator
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
 from telegram.ext import (
     ApplicationBuilder, ContextTypes, CommandHandler,
     MessageHandler, filters, CallbackQueryHandler
@@ -26,6 +26,37 @@ RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL")
 MAX_FILE_SIZE_MB = 50          # سقف حجم هر فایل (مگابایت)
 MAX_PAGES_HEAVY = 500          # سقف صفحات برای عملیات سنگین
 MAX_FILES = 15
+
+
+# ==================== توابع کمکی خروجی ====================
+
+def _make_out(data: bytes, filename: str):
+    """ساخت BytesIO آماده ارسال با نام فایل"""
+    bio = io.BytesIO(data if isinstance(data, (bytes, bytearray)) else bytes(data))
+    bio.seek(0)
+    bio.name = filename
+    return bio
+
+
+def _finalize_pdf_writer(writer, filename: str):
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    out.name = filename
+    return out
+
+
+def _finalize_fitz(pdf_doc, filename: str, garbage=3, deflate=True):
+    out = io.BytesIO()
+    pdf_doc.save(out, garbage=garbage, deflate=deflate)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = filename
+    return out
+
+
+def _is_pdf_bytes(data: bytes) -> bool:
+    return bool(data) and data[:5] == b"%PDF-"
 
 
 # ==================== توابع پردازش (Sync) ====================
@@ -80,6 +111,10 @@ def p_extract_text(file_bytes):
 
 def p_extract_tables(file_bytes):
     tables_text = ""
+    try:
+        _open_reader(file_bytes)  # بررسی رمز
+    except ValueError as ve:
+        return None, str(ve)
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         for page in pdf.pages:
             for table in page.extract_tables() or []:
@@ -591,29 +626,48 @@ def p_to_images(file_bytes):
 
 
 def p_info(file_bytes):
-    """اطعات کامل فایل PDF"""
-    reader = PdfReader(io.BytesIO(file_bytes))
-    pdf_doc = _open_fitz(file_bytes)
-    meta = reader.metadata or {}
+    """اطلاعات کامل فایل PDF"""
+    # برای info، حتی اگر رمزدار باشد سعی می‌کنیم متادیتا را بخوانیم
+    raw = PdfReader(io.BytesIO(file_bytes))
+    encrypted = bool(raw.is_encrypted)
+    if encrypted:
+        try:
+            raw.decrypt("")
+        except Exception:
+            pass
+    try:
+        reader = _open_reader(file_bytes)
+        pages = len(reader.pages)
+        meta = reader.metadata or {}
+    except ValueError:
+        pages = len(raw.pages) if getattr(raw, "pages", None) is not None else 0
+        meta = raw.metadata or {}
+    size_line = f"📦 حجم: {len(file_bytes) / 1024:.1f} KB"
+    dim_line = "—"
+    try:
+        pdf_doc = _open_fitz(file_bytes)
+        if len(pdf_doc):
+            dim_line = f"{pdf_doc[0].rect.width:.0f} × {pdf_doc[0].rect.height:.0f} pt"
+        pdf_doc.close()
+    except Exception:
+        pass
     info_lines = [
-        f"📄 تعداد صفحات: {len(reader.pages)}",
-        f"🔒 رمزدار: {'بله' if reader.is_encrypted else 'خیر'}",
-        f"📦 حجم تقریبی: {len(file_bytes) / 1024:.1f} KB",
-        f"📐 اندازه صفحه اول: {pdf_doc[0].rect.width:.0f} × {pdf_doc[0].rect.height:.0f} pt" if len(pdf_doc) else "",
+        "📄 اطلاعات فایل PDF",
+        f"صفحات: {pages}",
+        f"🔒 رمزدار: {'بله' if encrypted else 'خیر'}",
+        size_line,
+        f"📐 اندازه صفحه اول: {dim_line}",
         "",
         "--- متادیتا ---",
-        f"عنوان: {meta.get('/Title', '—')}",
-        f"نویسنده: {meta.get('/Author', '—')}",
-        f"موضوع: {meta.get('/Subject', '—')}",
-        f"سازنده: {meta.get('/Creator', '—')}",
-        f"تولیدکننده: {meta.get('/Producer', '—')}",
-        f"تاریخ ایجاد: {meta.get('/CreationDate', '—')}",
-        f"تاریخ تغییر: {meta.get('/ModDate', '—')}",
+        f"عنوان: {meta.get('/Title', '—') if meta else '—'}",
+        f"نویسنده: {meta.get('/Author', '—') if meta else '—'}",
+        f"موضوع: {meta.get('/Subject', '—') if meta else '—'}",
+        f"سازنده: {meta.get('/Creator', '—') if meta else '—'}",
+        f"تولیدکننده: {meta.get('/Producer', '—') if meta else '—'}",
+        f"تاریخ ایجاد: {meta.get('/CreationDate', '—') if meta else '—'}",
+        f"تاریخ تغییر: {meta.get('/ModDate', '—') if meta else '—'}",
     ]
-    pdf_doc.close()
-    out = io.BytesIO("\n".join(info_lines).encode('utf-8'))
-    out.name = "pdf_info.txt"
-    return out
+    return _make_out("\n".join(info_lines).encode("utf-8"), "pdf_info.txt")
 
 
 def p_remove_blank_pages(file_bytes):
@@ -837,19 +891,422 @@ def p_interleave(file_a, file_b):
     return out
 
 
+
+def p_search_count(file_bytes, query_text):
+    """شمارش تعداد تکرار یک عبارت در PDF"""
+    pdf_doc = _open_fitz(file_bytes)
+    total = 0
+    per_page = []
+    for i, page in enumerate(pdf_doc):
+        rects = page.search_for(query_text) or []
+        n = len(rects)
+        total += n
+        if n:
+            per_page.append(f"صفحه {i+1}: {n} مورد")
+    pdf_doc.close()
+    lines = [
+        f"🔍 عبارت: {query_text}",
+        f"جمع کل: {total}",
+        "",
+    ]
+    lines.extend(per_page[:80] if per_page else ["موردی پیدا نشد."])
+    out = io.BytesIO("\n".join(lines).encode("utf-8"))
+    out.name = "search_count.txt"
+    return out
+
+
+def p_redact_text(file_bytes, query_text):
+    """سیاه‌کردن (redact) عبارت پیدا‌شده"""
+    pdf_doc = _open_fitz(file_bytes)
+    found = False
+    for page in pdf_doc:
+        areas = page.search_for(query_text) or []
+        for a in areas:
+            page.add_redact_annot(a, fill=(0, 0, 0))
+            found = True
+        if areas:
+            page.apply_redactions()
+    if not found:
+        pdf_doc.close()
+        return None, "عبارت پیدا نشد."
+    out = io.BytesIO()
+    pdf_doc.save(out)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = "redacted.pdf"
+    return out, None
+
+
+def p_underline_text(file_bytes, query_text):
+    """زیرخط‌دار کردن عبارت"""
+    pdf_doc = _open_fitz(file_bytes)
+    found = False
+    for page in pdf_doc:
+        for rect in page.search_for(query_text) or []:
+            page.add_underline_annot(rect)
+            found = True
+    if not found:
+        pdf_doc.close()
+        return None, "عبارت پیدا نشد."
+    out = io.BytesIO()
+    pdf_doc.save(out)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = "underlined.pdf"
+    return out, None
+
+
+def p_crop_margins(file_bytes, margin_pt=36):
+    """برش حاشیه از همه صفحات (بر حسب point؛ پیش‌فرض ~0.5 اینچ)"""
+    pdf_doc = _open_fitz(file_bytes)
+    m = float(margin_pt)
+    for page in pdf_doc:
+        r = page.rect
+        if r.width <= 2 * m or r.height <= 2 * m:
+            continue
+        page.set_cropbox(fitz.Rect(r.x0 + m, r.y0 + m, r.x1 - m, r.y1 - m))
+    out = io.BytesIO()
+    pdf_doc.save(out)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = "cropped.pdf"
+    return out
+
+
+def p_add_border(file_bytes, width=2):
+    """افزودن قاب دور هر صفحه"""
+    pdf_doc = _open_fitz(file_bytes)
+    w = max(1, int(width))
+    for page in pdf_doc:
+        r = page.rect
+        page.draw_rect(r + (-1, -1, 1, 1), color=(0, 0, 0), width=w)
+    out = io.BytesIO()
+    pdf_doc.save(out)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = "bordered.pdf"
+    return out
+
+
+def p_invert_colors(file_bytes):
+    """معکوس کردن رنگ صفحات (مفید برای پس‌زمینه تیره)"""
+    pdf_doc = _open_fitz(file_bytes)
+    if len(pdf_doc) > MAX_PAGES_HEAVY:
+        pdf_doc.close()
+        return None, f"حداکثر {MAX_PAGES_HEAVY} صفحه مجاز است."
+    for i in range(len(pdf_doc)):
+        page = pdf_doc[i]
+        pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+        # invert RGB
+        samples = bytearray(pix.samples)
+        for j in range(0, len(samples), pix.n):
+            samples[j] = 255 - samples[j]
+            samples[j + 1] = 255 - samples[j + 1]
+            samples[j + 2] = 255 - samples[j + 2]
+        inv = fitz.Pixmap(pix.colorspace, pix.width, pix.height, bytes(samples), pix.alpha)
+        page.clean_contents()
+        page.insert_image(page.rect, pixmap=inv)
+    out = io.BytesIO()
+    pdf_doc.save(out, garbage=3, deflate=True)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = "inverted.pdf"
+    return out, None
+
+
+def p_odd_even_split(file_bytes):
+    """جدا کردن صفحات فرد و زوج در دو PDF داخل ZIP"""
+    reader = _open_reader(file_bytes)
+    odd = PdfWriter()
+    even = PdfWriter()
+    for i, page in enumerate(reader.pages):
+        if (i + 1) % 2 == 1:
+            odd.add_page(page)
+        else:
+            even.add_page(page)
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        b1, b2 = io.BytesIO(), io.BytesIO()
+        odd.write(b1)
+        even.write(b2)
+        zf.writestr("odd_pages.pdf", b1.getvalue())
+        zf.writestr("even_pages.pdf", b2.getvalue())
+    zip_buffer.seek(0)
+    zip_buffer.name = "odd_even.zip"
+    return zip_buffer
+
+
+def p_keep_last_n(file_bytes, n):
+    """نگه‌داشتن N صفحه آخر"""
+    reader = _open_reader(file_bytes)
+    total = len(reader.pages)
+    if n < 1 or n > total:
+        raise ValueError(f"N باید بین ۱ و {total} باشد.")
+    writer = PdfWriter()
+    for page in reader.pages[total - n:]:
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    out.name = f"last_{n}_pages.pdf"
+    return out
+
+
+def p_drop_first_n(file_bytes, n):
+    """حذف N صفحه اول"""
+    reader = _open_reader(file_bytes)
+    total = len(reader.pages)
+    if n < 0 or n >= total:
+        raise ValueError(f"N باید بین ۰ و {total - 1} باشد.")
+    writer = PdfWriter()
+    for page in reader.pages[n:]:
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    out.name = f"without_first_{n}.pdf"
+    return out
+
+
+def p_double_pages(file_bytes):
+    """تکرار پشت‌سرهم هر صفحه (هر صفحه دو بار)"""
+    reader = _open_reader(file_bytes)
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    out.name = "doubled_pages.pdf"
+    return out
+
+
+def p_nup(file_bytes, n=2):
+    """چند صفحه در یک برگ (2-up یا 4-up)"""
+    if n not in (2, 4):
+        raise ValueError("فقط 2 یا 4 پشتیبانی می‌شود.")
+    src = _open_fitz(file_bytes)
+    if len(src) > MAX_PAGES_HEAVY:
+        src.close()
+        return None, f"حداکثر {MAX_PAGES_HEAVY} صفحه مجاز است."
+    out_doc = fitz.open()
+    # A4 landscape for 2-up, portrait for 4-up
+    if n == 2:
+        W, H = 842, 595  # A4 landscape
+        cols, rows = 2, 1
+    else:
+        W, H = 595, 842
+        cols, rows = 2, 2
+    cell_w, cell_h = W / cols, H / rows
+    i = 0
+    total = len(src)
+    while i < total:
+        page = out_doc.new_page(width=W, height=H)
+        for r in range(rows):
+            for c in range(cols):
+                if i >= total:
+                    break
+                sp = src[i]
+                # scale source page into cell
+                rect = fitz.Rect(c * cell_w + 5, r * cell_h + 5, (c + 1) * cell_w - 5, (r + 1) * cell_h - 5)
+                page.show_pdf_page(rect, src, i)
+                i += 1
+    src.close()
+    out = io.BytesIO()
+    out_doc.save(out)
+    out_doc.close()
+    out.seek(0)
+    out.name = f"{n}up.pdf"
+    return out, None
+
+
+def p_tables_csv(file_bytes):
+    """استخراج جداول به CSV"""
+    import csv
+    rows_out = []
+    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+        for pi, page in enumerate(pdf.pages):
+            tables = page.extract_tables() or []
+            for ti, table in enumerate(tables):
+                rows_out.append([f"# page {pi+1} table {ti+1}"])
+                for row in table:
+                    rows_out.append([("" if c is None else str(c)) for c in row])
+                rows_out.append([])
+    if len(rows_out) <= 1:
+        return None, "جدولی پیدا نشد."
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    for r in rows_out:
+        writer.writerow(r)
+    out = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+    out.name = "tables.csv"
+    return out, None
+
+
+def p_set_metadata(file_bytes, title="", author=""):
+    """تنظیم عنوان و نویسنده"""
+    reader = _open_reader(file_bytes)
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    meta = {}
+    if title:
+        meta["/Title"] = title
+    if author:
+        meta["/Author"] = author
+    if meta:
+        writer.add_metadata(meta)
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    out.name = "metadata_updated.pdf"
+    return out
+
+
+def p_sign_text(file_bytes, signature):
+    """امضای متنی در گوشه پایین‌راست صفحه آخر"""
+    pdf_doc = _open_fitz(file_bytes)
+    page = pdf_doc[-1]
+    x = page.rect.width - 200
+    y = page.rect.height - 40
+    page.insert_text((x, y), signature, fontsize=14, color=(0, 0, 0.5))
+    out = io.BytesIO()
+    pdf_doc.save(out)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = "signed.pdf"
+    return out
+
+
+def p_to_html(file_bytes):
+    """خروجی ساده HTML از متن صفحات"""
+    reader = _open_reader(file_bytes)
+    parts = ["<!DOCTYPE html><html><head><meta charset='utf-8'><title>PDF</title></head><body>"]
+    for i, page in enumerate(reader.pages):
+        t = (page.extract_text() or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        parts.append(f"<h2>صفحه {i+1}</h2><pre>{t}</pre><hr>")
+    parts.append("</body></html>")
+    out = io.BytesIO("\n".join(parts).encode("utf-8"))
+    out.name = "export.html"
+    return out
+
+
+def p_flatten(file_bytes):
+    """تخت‌کردن حاشیه‌نویسی‌ها (annotations)"""
+    pdf_doc = _open_fitz(file_bytes)
+    out = io.BytesIO()
+    pdf_doc.save(out, garbage=4, deflate=True, clean=True)
+    pdf_doc.close()
+    out.seek(0)
+    out.name = "flattened.pdf"
+    return out
+
+
+def p_rotate_180(file_bytes):
+    """چرخش ۱۸۰ درجه همه صفحات"""
+    return p_rotate(file_bytes, angle=180)
+
+
+def p_extract_last_page(file_bytes):
+    """فقط صفحه آخر"""
+    reader = _open_reader(file_bytes)
+    if not reader.pages:
+        raise ValueError("فایل صفحه‌ای ندارد.")
+    writer = PdfWriter()
+    writer.add_page(reader.pages[-1])
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    out.name = "last_page.pdf"
+    return out
+
+
 async def run_bg(query, func, *args, action_name="پردازش"):
-    """اجرای تابع سنگین در thread جدا + نمایش progress ساده"""
+    """اجرای تابع سنگین در thread جدا + نمایش progress ساده + مدیریت خطا"""
     task = asyncio.create_task(asyncio.to_thread(func, *args))
-    for i in range(1, 12):
+    for i in range(1, 14):
         if task.done():
             break
         try:
-            bar = "█" * i + "░" * (10 - i)
-            await query.edit_message_text(f"{action_name}...\n\n📊 [{bar}] {min(i*10, 100)}%")
+            bar = "█" * min(i, 10) + "░" * max(0, 10 - i)
+            await query.edit_message_text(f"{action_name}...\n\n📊 [{bar}] {min(i * 8, 99)}%")
         except Exception:
             pass
-        await asyncio.sleep(0.4)
-    return await task
+        await asyncio.sleep(0.35)
+    try:
+        return await task
+    except ValueError as ve:
+        return None, str(ve)
+    except Exception as e:
+        logging.exception("run_bg error in %s", action_name)
+        return None, f"خطا در {action_name}: {str(e)[:180]}"
+
+
+async def send_result(bot, chat_id, out, query=None, msg=None):
+    """ارسال یکنواخت نتیجه (BytesIO یا tuple) با نام فایل درست"""
+    err = None
+    if isinstance(out, tuple):
+        out, err = out
+    if err:
+        text = f"❌ {err}"
+        if query:
+            try:
+                await query.edit_message_text(text)
+            except Exception:
+                await bot.send_message(chat_id=chat_id, text=text)
+        elif msg:
+            try:
+                await msg.edit_text(text)
+            except Exception:
+                await bot.send_message(chat_id=chat_id, text=text)
+        else:
+            await bot.send_message(chat_id=chat_id, text=text)
+        return False
+    if not out:
+        text = "❌ نتیجه‌ای تولید نشد."
+        if query:
+            try:
+                await query.edit_message_text(text)
+            except Exception:
+                pass
+        elif msg:
+            try:
+                await msg.edit_text(text)
+            except Exception:
+                pass
+        return False
+    try:
+        if hasattr(out, "seek"):
+            out.seek(0)
+        filename = getattr(out, "name", None) or "result.bin"
+        await bot.send_document(
+            chat_id=chat_id,
+            document=InputFile(out, filename=filename),
+            caption=f"✅ {filename}",
+        )
+        if query:
+            try:
+                await query.message.delete()
+            except Exception:
+                try:
+                    await query.edit_message_text(f"✅ انجام شد: {filename}")
+                except Exception:
+                    pass
+        if msg:
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+        return True
+    except Exception as e:
+        logging.exception("send_result failed")
+        text = f"❌ خطا در ارسال فایل: {str(e)[:180]}"
+        try:
+            await bot.send_message(chat_id=chat_id, text=text)
+        except Exception:
+            pass
+        return False
 
 
 def get_cancel_btn():
@@ -858,50 +1315,69 @@ def get_cancel_btn():
 
 def get_main_keyboard():
     return [
-        [InlineKeyboardButton("ℹ️ اطلاعات فایل", callback_data='info'),
-         InlineKeyboardButton("📝 استخراج متن", callback_data='extract_text')],
-        [InlineKeyboardButton("📊 استخراج جدول", callback_data='extract_tables'),
-         InlineKeyboardButton("🔗 استخراج لینک", callback_data='extract_links')],
-        [InlineKeyboardButton("🖼️ استخراج عکس‌ها", callback_data='extract_images'),
-         InlineKeyboardButton("🌐 ترجمه", callback_data='translate')],
-        [InlineKeyboardButton("📄 به Word", callback_data='to_word'),
-         InlineKeyboardButton("📑 Markdown", callback_data='to_markdown')],
-        [InlineKeyboardButton("🔇 فشرده‌سازی", callback_data='compress'),
-         InlineKeyboardButton("🔗 ادغام فایل‌ها", callback_data='merge')],
-        [InlineKeyboardButton("✂️ تفکیک تک‌صفحه", callback_data='split_single'),
-         InlineKeyboardButton("📄 فقط صفحه اول", callback_data='keep_first')],
-        [InlineKeyboardButton("📑 استخراج محدوده", callback_data='extract_range'),
-         InlineKeyboardButton("📋 استخراج صفحات", callback_data='extract_pages')],
+        [InlineKeyboardButton("ℹ️ اطلاعات", callback_data='info'),
+         InlineKeyboardButton("📝 متن", callback_data='extract_text'),
+         InlineKeyboardButton("📊 آمار متن", callback_data='text_stats')],
+        [InlineKeyboardButton("📋 جدول", callback_data='extract_tables'),
+         InlineKeyboardButton("📥 جدول CSV", callback_data='tables_csv'),
+         InlineKeyboardButton("🔗 لینک", callback_data='extract_links')],
+        [InlineKeyboardButton("🖼️ عکس‌ها", callback_data='extract_images'),
+         InlineKeyboardButton("🌐 ترجمه", callback_data='translate'),
+         InlineKeyboardButton("🔍 شمارش عبارت", callback_data='search_count')],
+        [InlineKeyboardButton("📄 Word", callback_data='to_word'),
+         InlineKeyboardButton("📑 MD", callback_data='to_markdown'),
+         InlineKeyboardButton("🌐 HTML", callback_data='to_html')],
+        [InlineKeyboardButton("🔇 فشرده", callback_data='compress'),
+         InlineKeyboardButton("🔗 ادغام", callback_data='merge'),
+         InlineKeyboardButton("🔀 یک‌درمیان", callback_data='interleave')],
+        [InlineKeyboardButton("✂️ تک‌صفحه", callback_data='split_single'),
+         InlineKeyboardButton("📦 هر N صفحه", callback_data='split_every'),
+         InlineKeyboardButton("📄 صفحه اول", callback_data='keep_first')],
+        [InlineKeyboardButton("📄 صفحه آخر", callback_data='last_page'),
+         InlineKeyboardButton("📑 محدوده", callback_data='extract_range'),
+         InlineKeyboardButton("📋 انتخاب صفحات", callback_data='extract_pages')],
         [InlineKeyboardButton("🗑️ حذف صفحات", callback_data='delete_pages'),
-         InlineKeyboardButton("🧹 حذف صفحات خالی", callback_data='remove_blank')],
+         InlineKeyboardButton("🧹 صفحات خالی", callback_data='remove_blank'),
+         InlineKeyboardButton("奇数 فرد/زوج", callback_data='odd_even')],
         [InlineKeyboardButton("➕ صفحه خالی", callback_data='insert_blank'),
-         InlineKeyboardButton("📌 جابجایی صفحه", callback_data='move_page')],
-        [InlineKeyboardButton("🔄 معکوس", callback_data='reverse'),
-         InlineKeyboardButton("🔄 چرخش همه", callback_data='rotate')],
-        [InlineKeyboardButton("🔃 چرخش یک صفحه", callback_data='rotate_one'),
+         InlineKeyboardButton("📌 به آخر", callback_data='move_page'),
          InlineKeyboardButton("📑 تکرار صفحه", callback_data='duplicate')],
-        [InlineKeyboardButton("🔢 شماره‌گذاری", callback_data='add_numbers'),
-         InlineKeyboardButton("📰 هدر و فوتر", callback_data='header_footer')],
+        [InlineKeyboardButton("🔄 معکوس", callback_data='reverse'),
+         InlineKeyboardButton("🔄 ۹۰°", callback_data='rotate'),
+         InlineKeyboardButton("🔃 ۱۸۰°", callback_data='rotate_180')],
+        [InlineKeyboardButton("🔃 یک صفحه", callback_data='rotate_one'),
+         InlineKeyboardButton("📄 دوبله صفحات", callback_data='double_pages'),
+         InlineKeyboardButton("📐 2-up/4-up", callback_data='nup')],
+        [InlineKeyboardButton("🔢 شماره", callback_data='add_numbers'),
+         InlineKeyboardButton("📰 هدر/فوتر", callback_data='header_footer'),
+         InlineKeyboardButton("🔖 مهر", callback_data='stamp')],
         [InlineKeyboardButton("🖍️ هایلایت", callback_data='highlight'),
-         InlineKeyboardButton("💧 واترمارک", callback_data='watermark')],
-        [InlineKeyboardButton("🔍 جایگزینی متن", callback_data='find_replace'),
-         InlineKeyboardButton("⏱️ درج تاریخ", callback_data='timestamp')],
-        [InlineKeyboardButton("📏 به A4", callback_data='resize_a4'),
-         InlineKeyboardButton("⚫ سیاه‌وسفید", callback_data='grayscale')],
+         InlineKeyboardButton("밑 زیرخط", callback_data='underline'),
+         InlineKeyboardButton("⬛ سانسور", callback_data='redact')],
+        [InlineKeyboardButton("💧 واترمارک", callback_data='watermark'),
+         InlineKeyboardButton("✍️ امضا", callback_data='sign'),
+         InlineKeyboardButton("🖼️ قاب", callback_data='border')],
+        [InlineKeyboardButton("🔍 جایگزینی", callback_data='find_replace'),
+         InlineKeyboardButton("⏱️ تاریخ", callback_data='timestamp'),
+         InlineKeyboardButton("🏷️ متادیتا", callback_data='set_meta')],
+        [InlineKeyboardButton("📏 A4", callback_data='resize_a4'),
+         InlineKeyboardButton("⚫ سیاه‌سفید", callback_data='grayscale'),
+         InlineKeyboardButton("🎨 معکوس رنگ", callback_data='invert')],
+        [InlineKeyboardButton("✂️ برش حاشیه", callback_data='crop'),
+         InlineKeyboardButton("📄 بدون N اول", callback_data='drop_first'),
+         InlineKeyboardButton("📄 N آخر", callback_data='keep_last')],
         [InlineKeyboardButton("🖼️ PDF→عکس", callback_data='to_images'),
-         InlineKeyboardButton("🖼️ عکس→PDF", callback_data='images_to_pdf')],
-        [InlineKeyboardButton("🔒 رمزگذاری", callback_data='encrypt'),
-         InlineKeyboardButton("🔓 باز کردن قفل", callback_data='decrypt')],
-        [InlineKeyboardButton("🚫 ضدپرینت", callback_data='restrict_print'),
-         InlineKeyboardButton("🧹 پاک متادیتا", callback_data='clear_metadata')],
-        [InlineKeyboardButton("🖼️ کاور", callback_data='add_cover'),
+         InlineKeyboardButton("🖼️ عکس→PDF", callback_data='images_to_pdf'),
+         InlineKeyboardButton("📎 تخت‌سازی", callback_data='flatten')],
+        [InlineKeyboardButton("🔒 رمز", callback_data='encrypt'),
+         InlineKeyboardButton("🔓 بازکردن", callback_data='decrypt'),
+         InlineKeyboardButton("🚫 ضدپرینت", callback_data='restrict_print')],
+        [InlineKeyboardButton("🧹 متادیتا پاک", callback_data='clear_metadata'),
+         InlineKeyboardButton("🖼️ کاور", callback_data='add_cover'),
          InlineKeyboardButton("🏷️ لوگو", callback_data='add_logo')],
-        [InlineKeyboardButton("📊 آمار متن", callback_data='text_stats'),
-         InlineKeyboardButton("📦 تقسیم هر N صفحه", callback_data='split_every')],
-        [InlineKeyboardButton("🔖 مهر متن", callback_data='stamp'),
-         InlineKeyboardButton("🔀 ادغام یک‌درمیان", callback_data='interleave')],
         [InlineKeyboardButton("♻️ پاک کردن فایل‌ها", callback_data='clear_files')]
     ]
+
 
 
 # ==================== هندلرها ====================
@@ -916,8 +1392,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⚠️ حداکثر حجم هر فایل: {MAX_FILE_SIZE_MB} مگابایت\n"
         f"⚠️ حداکثر صفحات عملیات سنگین: {MAX_PAGES_HEAVY}\n"
         f"⚠️ حداکثر تعداد فایل: {MAX_FILES}\n\n"
-        "فایل PDF بفرستید.\n"
-        "عکس→PDF: دستور /img2pdf یا دکمه مربوطه بعد از ارسال PDF."
+        "📎 یک یا چند فایل PDF بفرستید، سپس عملیات را از دکمه‌ها انتخاب کنید.\n"
+        "🖼️ عکس→PDF: /img2pdf\n"
+        "💡 بعد از هر ویرایش PDF، همان فایل برای عملیات بعدی نگه داشته می‌شود."
     )
 
 
@@ -941,15 +1418,23 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         pdf_file = await doc.get_file()
-        file_bytes = await pdf_file.download_as_bytearray()
-        context.user_data['files'].append(bytes(file_bytes))
+        file_bytes = bytes(await pdf_file.download_as_bytearray())
+        if not _is_pdf_bytes(file_bytes):
+            await update.message.reply_text("❌ فایل دریافتی ساختار PDF معتبر ندارد.")
+            return
+        context.user_data['files'].append(file_bytes)
         context.user_data['state'] = None
+        context.user_data['last_filename'] = doc.file_name or "document.pdf"
     except Exception as e:
-        await update.message.reply_text(f"❌ خطا در دریافت فایل: {str(e)}")
+        await update.message.reply_text(f"❌ خطا در دریافت فایل: {str(e)[:200]}")
         return
 
     count = len(context.user_data['files'])
-    msg = "فایل دریافت شد! یک عملیات انتخاب کنید:" if count == 1 else f"✅ فایل {count} دریافت شد.\nفایل بعدی بفرستید یا عملیات را انتخاب کنید:"
+    size_kb = len(file_bytes) / 1024
+    if count == 1:
+        msg = f"✅ فایل دریافت شد ({size_kb:.1f} KB)\nیک عملیات انتخاب کنید:"
+    else:
+        msg = f"✅ فایل {count} دریافت شد ({size_kb:.1f} KB)\nفایل بعدی بفرستید یا عملیات را انتخاب کنید:"
     await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(get_main_keyboard()))
 
 
@@ -994,19 +1479,39 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action == 'extract_text':
             out = await run_bg(query, p_extract_text, file_bytes, action_name="استخراج متن")
         elif action == 'extract_tables':
-            out, err = await run_bg(query, p_extract_tables, file_bytes, action_name="استخراج جدول")
+            result = await run_bg(query, p_extract_tables, file_bytes, action_name="استخراج جدول")
+            if isinstance(result, tuple):
+                out, err = result
+            else:
+                out = result
         elif action == 'extract_links':
-            out, err = await run_bg(query, p_extract_links, file_bytes, action_name="استخراج لینک")
+            result = await run_bg(query, p_extract_links, file_bytes, action_name="استخراج لینک")
+            if isinstance(result, tuple):
+                out, err = result
+            else:
+                out = result
         elif action == 'extract_images':
-            out, err = await run_bg(query, p_extract_images, file_bytes, action_name="استخراج عکس‌ها")
+            result = await run_bg(query, p_extract_images, file_bytes, action_name="استخراج عکس‌ها")
+            if isinstance(result, tuple):
+                out, err = result
+            else:
+                out = result
         elif action == 'to_markdown':
             out = await run_bg(query, p_to_markdown, file_bytes, action_name="تبدیل به Markdown")
         elif action == 'translate':
-            out, err = await run_bg(query, p_translate, file_bytes, action_name="ترجمه")
+            result = await run_bg(query, p_translate, file_bytes, action_name="ترجمه")
+            if isinstance(result, tuple):
+                out, err = result
+            else:
+                out = result
         elif action == 'to_word':
             out = await run_bg(query, p_to_word, file_bytes, action_name="تبدیل به Word")
         elif action == 'split_single':
-            out, err = await run_bg(query, p_split_single, file_bytes, action_name="تفکیک صفحات")
+            result = await run_bg(query, p_split_single, file_bytes, action_name="تفکیک صفحات")
+            if isinstance(result, tuple):
+                out, err = result
+            else:
+                out = result
         elif action == 'keep_first':
             out = await run_bg(query, p_keep_first_page, file_bytes, action_name="نگه‌داشتن صفحه اول")
         elif action == 'reverse':
@@ -1058,6 +1563,34 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.edit_message_text("⚠️ برای ادغام یک‌درمیان حداقل دو فایل PDF بفرستید.")
                 return
             out = await run_bg(query, p_interleave, files[0], files[1], action_name="ادغام یک‌درمیان")
+        elif action == 'tables_csv':
+            result = await run_bg(query, p_tables_csv, file_bytes, action_name="استخراج CSV")
+            if isinstance(result, tuple):
+                out, err = result
+            else:
+                out = result
+        elif action == 'to_html':
+            out = await run_bg(query, p_to_html, file_bytes, action_name="خروجی HTML")
+        elif action == 'last_page':
+            out = await run_bg(query, p_extract_last_page, file_bytes, action_name="صفحه آخر")
+        elif action == 'odd_even':
+            out = await run_bg(query, p_odd_even_split, file_bytes, action_name="فرد/زوج")
+        elif action == 'rotate_180':
+            out = await run_bg(query, p_rotate_180, file_bytes, action_name="چرخش ۱۸۰")
+        elif action == 'double_pages':
+            out = await run_bg(query, p_double_pages, file_bytes, action_name="دوبله صفحات")
+        elif action == 'border':
+            out = await run_bg(query, p_add_border, file_bytes, action_name="افزودن قاب")
+        elif action == 'invert':
+            result = await run_bg(query, p_invert_colors, file_bytes, action_name="معکوس رنگ")
+            if isinstance(result, tuple):
+                out, err = result
+            else:
+                out = result
+        elif action == 'flatten':
+            out = await run_bg(query, p_flatten, file_bytes, action_name="تخت‌سازی")
+        elif action == 'crop':
+            out = await run_bg(query, p_crop_margins, file_bytes, action_name="برش حاشیه")
 
         # عملیات‌های نیازمند ورودی
         elif action == 'extract_range':
@@ -1110,6 +1643,41 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=get_cancel_btn()
             )
             context.user_data['state'] = 'waiting_stamp'
+            return
+        elif action == 'search_count':
+            await query.edit_message_text("🔍 چه عبارتی شمارش شود؟", reply_markup=get_cancel_btn())
+            context.user_data['state'] = 'waiting_search_count'
+            return
+        elif action == 'redact':
+            await query.edit_message_text("⬛ چه عبارتی سانسور (سیاه) شود؟", reply_markup=get_cancel_btn())
+            context.user_data['state'] = 'waiting_redact'
+            return
+        elif action == 'underline':
+            await query.edit_message_text("밑 چه عبارتی زیرخط‌دار شود؟", reply_markup=get_cancel_btn())
+            context.user_data['state'] = 'waiting_underline'
+            return
+        elif action == 'nup':
+            await query.edit_message_text("📐 چند صفحه در یک برگ؟ (2 یا 4)", reply_markup=get_cancel_btn())
+            context.user_data['state'] = 'waiting_nup'
+            return
+        elif action == 'keep_last':
+            await query.edit_message_text("📄 چند صفحه آخر نگه داشته شود؟", reply_markup=get_cancel_btn())
+            context.user_data['state'] = 'waiting_keep_last'
+            return
+        elif action == 'drop_first':
+            await query.edit_message_text("📄 چند صفحه اول حذف شود؟", reply_markup=get_cancel_btn())
+            context.user_data['state'] = 'waiting_drop_first'
+            return
+        elif action == 'sign':
+            await query.edit_message_text("✍️ متن امضا را بفرستید:", reply_markup=get_cancel_btn())
+            context.user_data['state'] = 'waiting_sign'
+            return
+        elif action == 'set_meta':
+            await query.edit_message_text(
+                "🏷️ متادیتا را به این شکل بفرستید:\nعنوان | نویسنده",
+                reply_markup=get_cancel_btn()
+            )
+            context.user_data['state'] = 'waiting_meta'
             return
         elif action == 'encrypt':
             await query.edit_message_text("🔑 رمز عبور دلخواه را بفرستید:", reply_markup=get_cancel_btn())
@@ -1164,21 +1732,31 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data['state'] = 'waiting_logo'
             return
 
-        # ارسال نتیجه
+        # ارسال نتیجه یکنواخت
+        if isinstance(out, tuple):
+            out, err = out[0], out[1]
         if err:
-            await query.edit_message_text(f"❌ {err}")
-        elif out:
-            await context.bot.send_document(chat_id=user_id, document=out)
-            try:
-                await query.message.delete()
-            except Exception:
-                pass
+            await send_result(context.bot, user_id, (None, err), query=query)
         else:
-            await query.edit_message_text("❌ نتیجه‌ای تولید نشد.")
+            ok = await send_result(context.bot, user_id, out, query=query)
+            # اگر خروجی PDF بود، فایل جاری را با نسخه جدید جایگزین کن (زنجیره عملیات)
+            if ok and out is not None and hasattr(out, 'name') and str(getattr(out, 'name', '')).lower().endswith('.pdf'):
+                try:
+                    out.seek(0)
+                    context.user_data['files'][0] = out.read()
+                    out.seek(0)
+                except Exception:
+                    pass
 
     except Exception as e:
         logging.exception("Error in button_handler")
-        await query.edit_message_text(f"❌ خطا: {str(e)[:200]}")
+        try:
+            await query.edit_message_text(f"❌ خطا: {str(e)[:200]}")
+        except Exception:
+            try:
+                await context.bot.send_message(chat_id=user_id, text=f"❌ خطا: {str(e)[:200]}")
+            except Exception:
+                pass
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1197,19 +1775,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if text.strip() in ("تمام", "تمام شد", "done", "Done"):
                 images = context.user_data.get('images', [])
                 if not images:
-                    err = "هیچ عکسی ارسال نشده."
+                    await send_result(context.bot, user_id, (None, "هیچ عکسی ارسال نشده."), msg=msg)
                 else:
                     result = await asyncio.to_thread(p_images_to_pdf, images)
-                    if isinstance(result, tuple):
-                        out, err = result
-                    else:
-                        out = result
+                    await send_result(context.bot, user_id, result, msg=msg)
                 context.user_data['images'] = []
-                if err:
-                    await msg.edit_text(f"❌ {err}")
-                elif out:
-                    await context.bot.send_document(chat_id=user_id, document=out)
-                    await msg.delete()
                 context.user_data['state'] = None
             else:
                 await msg.edit_text("عکس بفرستید یا وقتی تمام شد بنویسید: تمام")
@@ -1368,19 +1938,75 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 err = f"خطا: {e}"
 
+        elif state == 'waiting_search_count':
+            out = await asyncio.to_thread(p_search_count, file_bytes, text)
+
+        elif state == 'waiting_redact':
+            out, err = await asyncio.to_thread(p_redact_text, file_bytes, text)
+
+        elif state == 'waiting_underline':
+            out, err = await asyncio.to_thread(p_underline_text, file_bytes, text)
+
+        elif state == 'waiting_nup':
+            try:
+                n = int(text.strip())
+                result = await asyncio.to_thread(p_nup, file_bytes, n)
+                if isinstance(result, tuple):
+                    out, err = result
+                else:
+                    out = result
+            except Exception:
+                err = "فقط 2 یا 4 وارد کنید."
+
+        elif state == 'waiting_keep_last':
+            try:
+                n = int(text.strip())
+                out = await asyncio.to_thread(p_keep_last_n, file_bytes, n)
+            except ValueError as ve:
+                err = str(ve)
+            except Exception:
+                err = "یک عدد وارد کنید."
+
+        elif state == 'waiting_drop_first':
+            try:
+                n = int(text.strip())
+                out = await asyncio.to_thread(p_drop_first_n, file_bytes, n)
+            except ValueError as ve:
+                err = str(ve)
+            except Exception:
+                err = "یک عدد وارد کنید."
+
+        elif state == 'waiting_sign':
+            out = await asyncio.to_thread(p_sign_text, file_bytes, text)
+
+        elif state == 'waiting_meta':
+            if "|" not in text:
+                err = "فرمت: عنوان | نویسنده"
+            else:
+                a, b = text.split("|", 1)
+                out = await asyncio.to_thread(p_set_metadata, file_bytes, a.strip(), b.strip())
+
+        if isinstance(out, tuple):
+            out, err = out[0], out[1]
         if err:
-            await msg.edit_text(f"❌ {err}")
-        elif out:
-            await context.bot.send_document(chat_id=user_id, document=out)
-            await msg.delete()
+            await send_result(context.bot, user_id, (None, err), msg=msg)
         else:
-            await msg.edit_text("❌ نتیجه‌ای تولید نشد.")
+            ok = await send_result(context.bot, user_id, out, msg=msg)
+            if ok and out is not None and hasattr(out, 'name') and str(getattr(out, 'name', '')).lower().endswith('.pdf'):
+                try:
+                    out.seek(0)
+                    context.user_data['files'][0] = out.read()
+                    out.seek(0)
+                except Exception:
+                    pass
 
     except Exception as e:
         logging.exception("Error in handle_text")
-        await msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+        try:
+            await msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+        except Exception:
+            pass
     finally:
-        # فقط اگر هنوز در حالت جمع‌آوری عکس نیستیم state را پاک کن
         if context.user_data.get('state') != 'waiting_images_to_pdf':
             context.user_data['state'] = None
 
@@ -1419,11 +2045,19 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         photo_file = await update.message.photo[-1].get_file()
         img_bytes = await photo_file.download_as_bytearray()
         out = await asyncio.to_thread(p_add_logo, file_bytes, bytes(img_bytes))
-        await context.bot.send_document(chat_id=user_id, document=out)
-        await msg.delete()
+        ok = await send_result(context.bot, user_id, out, msg=msg)
+        if ok and out is not None:
+            try:
+                out.seek(0)
+                context.user_data['files'][0] = out.read()
+            except Exception:
+                pass
     except Exception as e:
         logging.exception("Error in handle_photo")
-        await msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+        try:
+            await msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+        except Exception:
+            pass
     finally:
         context.user_data['state'] = None
 
